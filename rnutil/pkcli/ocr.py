@@ -52,8 +52,8 @@ _DEFAULT_PROMPT = textwrap.dedent(
 def openai(file_pdf):
     """Send file_pdf to OpenAI vision and write same-basename .txt.
 
-        Args:
-    n        file_pdf (str): PDF path
+    Args:
+       file_pdf (str): PDF path
     """
 
     def _pdf_path(file_pdf):
