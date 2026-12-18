@@ -79,3 +79,71 @@ def test_magick():
         ocr.magick("x.pdf")
         out = subprocess.check_output(["gs", "-sDEVICE=txtwrite", "-o", "-", "x.pdf"])
         assert t.encode() in out
+
+
+def test_ollama(monkeypatch):
+    from base64 import b64decode
+    from pykern import pkio, pkunit
+    from pykern.pkcli import CommandError
+    from pykern.pkcollections import PKDict
+    from rnutil.pkcli import ocr
+    from shutil import which
+    from subprocess import check_call
+
+    def _post(url, json, timeout):
+        assert url == "http://127.0.0.1:11434/api/chat"
+        assert json.model == "qwen3-vl:32b-instruct-q8_0"
+        assert not json.stream
+        p = b64decode(json.messages[0].images[0])
+        assert p.startswith(b"\x89PNG")
+        prompts.append(json.messages[0].content)
+        a.append(p)
+        t = next(i)
+        return PKDict(ok=True, json=lambda: PKDict(message=PKDict(content=t)))
+
+    if not which("gs"):
+        pytest.skip("Ghostscript not available")
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    monkeypatch.setattr(ocr.requests, "post", _post)
+    a = []
+    prompts = []
+    i = iter(("Dear Pat\n\nWe went", "", "[CONTINUE]\nto town.\n\nLove, Jo"))
+    with pkunit.save_chdir_work():
+        check_call(
+            [
+                "gs",
+                "-q",
+                "-o",
+                "x.pdf",
+                "-sDEVICE=pdfwrite",
+                "-c",
+                "<< /PageSize [72 72] >> setpagedevice 0 0 10 10 rectfill showpage showpage 0 0 20 20 rectfill showpage",
+            ]
+        )
+        ocr.ollama("x.pdf")
+        assert len(set(a)) == 3
+        assert "We went" not in prompts[0]
+        for prompt in prompts[1:]:
+            assert "We went" in prompt
+            assert "Dear Pat" not in prompt
+        assert pkio.read_text("x.txt") == "Dear Pat\n\nWe went to town.\n\nLove, Jo\n"
+        pkio.py_path("x.pdf").copy(pkio.py_path("y.pdf"))
+        i = iter(("Dear Pat", "We went  \n\nto town and", "came home.\n\nLove, Jo"))
+        ocr.ollama("y.pdf")
+        assert pkio.read_text("y.txt") == (
+            "Dear Pat\n\nWe went to town and came home.\n\nLove, Jo\n"
+        )
+        with pytest.raises(CommandError):
+            ocr.ollama("x.pdf")
+
+
+def test_wrap_text():
+    from rnutil.pkcli import ocr
+
+    header = "4/3/81\n123 Main St\nDenver, CO\n\n"
+    line = "word " * 19 + "today"
+    url = "https://example.org/" + "long-path-" * 10
+    ending = "\n\nLove,\nMom\n"
+    assert ocr._wrap_text(f"{header}{line} next {url}{ending}") == (
+        f"{header}{line}\nnext\n{url}{ending}"
+    )

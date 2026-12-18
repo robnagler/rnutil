@@ -4,15 +4,21 @@
 :license: http://www.apache.org/licenses/LICENSE-2.0.html
 """
 
-from pykern import pkio, pkjson
+from pykern.pkcollections import PKDict
 import base64
 import os
 import pykern.pkcli
+import pykern.pkio
+import pykern.pkjson
+import re
 import requests
+import subprocess
+import tempfile
 import textwrap
 
 
-_DEFAULT_MODEL = "gpt-5-mini"
+_OLLAMA_MODEL = "qwen3-vl:32b-instruct-q8_0"
+_OPENAI_MODEL = "gpt-5-mini"
 _DEFAULT_PROMPT = textwrap.dedent(
     """
     Transcribe this PDF into clean, readable plain text.
@@ -31,53 +37,14 @@ _DEFAULT_PROMPT = textwrap.dedent(
 
     Formatting matters:
     - Use a blank line between logical paragraphs.
-    - Reflow continuous prose into readable plain-text paragraphs with actual
-      newline characters in the returned text.
-    - Do not put an entire paragraph on one physical line and rely on the
-      viewer to wrap it.
-    - Hard rule: every output line must be 80 characters or fewer, except for
-      a single unbreakable token such as a URL. Break long prose lines at a
-      natural space before column 80; do not split words.
+    - Return each prose paragraph on one line. The application wraps it.
     - Preserve original line breaks for addresses, phone-number blocks,
       postscripts, signoffs, lists, calculations, and intentionally short
       handwritten lines.
-    - Before returning, check the transcription line by line and fix any line
-      longer than 80 characters.
 
     Return only the transcription.
     """,
 ).strip()
-
-
-def openai(file_pdf):
-    """Send file_pdf to OpenAI vision and write same-basename .txt.
-
-    Args:
-       file_pdf (str): PDF path
-    """
-
-    def _pdf_path(file_pdf):
-        p = pkio.py_path(file_pdf)
-        if not p.check(file=1):
-            pykern.pkcli.command_error("{}: not found", p)
-        if p.ext.lower() != ".pdf":
-            pykern.pkcli.command_error("{}: not a PDF", p)
-        return p
-
-    p = _pdf_path(file_pdf)
-    o = p.new(ext="txt")
-    if o.exists():
-        pykern.pkcli.command_error("refusing to overwrite existing file={}", o)
-    return pkio.write_text(
-        o,
-        _extract_output_text(
-            _call_openai(
-                p,
-                _DEFAULT_PROMPT,
-                os.environ.get("OPENAI_MODEL") or _DEFAULT_MODEL,
-            )
-        ),
-    )
 
 
 def magick(file_pdf):
@@ -88,13 +55,10 @@ def magick(file_pdf):
     Args:
         file_pdf (str): file to convert
     """
-    import os
-    import os.path
-    import random
-    import subprocess
+    from random import randint
 
     assert os.path.isfile(file_pdf), "{}: not found".format(file_pdf)
-    p = "ocr-{}".format(random.randint(100000, 999999))
+    p = "ocr-{}".format(randint(100000, 999999))
     t = "{}.tif".format(p)
     n = "{}.pdf".format(p)
     z = "zz-{}".format(file_pdf)
@@ -106,6 +70,108 @@ def magick(file_pdf):
     os.rename(file_pdf, z)
     os.rename(n, file_pdf)
     os.remove(z)
+
+
+def ollama(file_pdf):
+    """Transcribe a handwritten PDF to .txt with local Ollama (OLLAMA_MODEL)."""
+
+    continuation = "[CONTINUE]"
+
+    def _page(p, previous):
+        prompt = _DEFAULT_PROMPT.replace("this PDF", "this page")
+        prompt += (
+            "\nFollow the writer's reading order across columns and card panels."
+            " Join prose that continues across panels with a space, without a"
+            " paragraph break. Leave unfinished sentences unfinished."
+        )
+        if previous:
+            prompt += (
+                "\nThe previous page ended with this paragraph (context only,"
+                " do not repeat it):\n"
+                f"{previous}\n"
+                "If the first text on this page continues that paragraph,"
+                f" start your transcription with {continuation} followed by"
+                " the text on this page. Otherwise return only this page's text."
+            )
+        r = requests.post(
+            "http://127.0.0.1:11434/api/chat",
+            json=PKDict(
+                messages=[
+                    PKDict(
+                        content=prompt,
+                        images=[
+                            base64.b64encode(pykern.pkio.read_binary(p)).decode("ascii")
+                        ],
+                        role="user",
+                    )
+                ],
+                model=os.environ.get("OLLAMA_MODEL") or _OLLAMA_MODEL,
+                options=PKDict(temperature=0),
+                stream=False,
+            ),
+            timeout=600,
+        )
+        if not r.ok:
+            pykern.pkcli.command_error("Ollama API error {}: {}", r.status_code, r.text)
+        t = r.json()
+        if t.get("done_reason") == "length":
+            pykern.pkcli.command_error(
+                "Ollama truncated transcription of {}", p.basename
+            )
+        return t["message"]["content"].strip()
+
+    def _pages(d):
+        subprocess.check_call(
+            [
+                "gs",
+                "-q",
+                "-dSAFER",
+                "-o",
+                f"{d}/%08d.png",
+                "-sDEVICE=png16m",
+                "-r200",
+                str(f.pdf),
+            ]
+        )
+        paragraphs = []
+        for p in pykern.pkio.sorted_glob(f"{d}/*.png"):
+            t = _page(p, paragraphs[-1] if paragraphs else "")
+            continues = t.startswith(continuation)
+            if not (t := t.removeprefix(continuation).strip()):
+                continue
+            if continues and paragraphs:
+                t = paragraphs.pop().rstrip() + " " + t
+            paragraphs.extend(t.split("\n\n"))
+        # Models sometimes omit the marker at a page or panel boundary.
+        return re.sub(
+            r"(?<=[a-z])[ \t]*\n\s*\n(?=[a-z])",
+            " ",
+            "\n\n".join(paragraphs),
+        )
+
+    f = _paths(file_pdf)
+    with tempfile.TemporaryDirectory() as d:
+        return pykern.pkio.write_text(f.txt, _wrap_text(_pages(d)))
+
+
+def openai(file_pdf):
+    """Send file_pdf to OpenAI vision and write same-basename .txt.
+
+    Args:
+       file_pdf (str): PDF path
+    """
+
+    f = _paths(file_pdf)
+    return pykern.pkio.write_text(
+        f.txt,
+        _extract_output_text(
+            _call_openai(
+                f.pdf,
+                _DEFAULT_PROMPT,
+                os.environ.get("OPENAI_MODEL") or _OPENAI_MODEL,
+            )
+        ),
+    )
 
 
 def _call_openai(pdf_path, prompt, model):
@@ -120,9 +186,9 @@ def _call_openai(pdf_path, prompt, model):
                             "type": "input_file",
                             "filename": pdf_path.basename,
                             "file_data": "data:application/pdf;base64,{}".format(
-                                base64.b64encode(pkio.read_binary(pdf_path)).decode(
-                                    "ascii"
-                                ),
+                                base64.b64encode(
+                                    pykern.pkio.read_binary(pdf_path)
+                                ).decode("ascii"),
                             ),
                         },
                         {
@@ -136,7 +202,7 @@ def _call_openai(pdf_path, prompt, model):
 
     def _response_text(response):
         try:
-            return pkjson.dump_pretty(response.json()).rstrip()
+            return pykern.pkjson.dump_pretty(response.json()).rstrip()
         except ValueError:
             return response.text
 
@@ -150,7 +216,7 @@ def _call_openai(pdf_path, prompt, model):
         ),
         headers={
             "Authorization": f"Bearer {k}",
-            "Content-Type": pkjson.CONTENT_TYPE,
+            "Content-Type": pykern.pkjson.CONTENT_TYPE,
         },
         json=_prompt(),
         timeout=300,
@@ -168,11 +234,8 @@ def _call_openai(pdf_path, prompt, model):
 
 
 def _extract_output_text(response):
-    def _newline(text):
-        return text if text.endswith("\n") else text + "\n"
-
     if isinstance(response.get("output_text"), str):
-        return _newline(response["output_text"])
+        return _wrap_text(response["output_text"])
     rv = []
     for o in response.get("output", []):
         if o.get("type") == "message":
@@ -182,8 +245,35 @@ def _extract_output_text(response):
         elif o.get("type") == "output_text":
             rv.append(o.get("text", ""))
     if rv:
-        return _newline("".join(rv))
+        return _wrap_text("".join(rv))
     pykern.pkcli.command_error(
         "OpenAI response did not contain output text: {}",
-        pkjson.dump_pretty(response).rstrip(),
+        pykern.pkjson.dump_pretty(response).rstrip(),
     )
+
+
+def _paths(file_pdf):
+    def _pdf_path(file_pdf):
+        p = pykern.pkio.py_path(file_pdf)
+        if not p.check(file=1):
+            pykern.pkcli.command_error("{}: not found", p)
+        if p.ext.lower() != ".pdf":
+            pykern.pkcli.command_error("{}: not a PDF", p)
+        return p
+
+    p = _pdf_path(file_pdf)
+    o = p.new(ext="txt")
+    if o.exists():
+        pykern.pkcli.command_error("refusing to overwrite existing file={}", o)
+    return PKDict(pdf=p, txt=o)
+
+
+def _wrap_text(text):
+    """Wrap long lines without merging intentional breaks or splitting words."""
+    wrapper = textwrap.TextWrapper(
+        width=100, break_long_words=False, break_on_hyphens=False
+    )
+    return "\n".join(
+        wrapper.fill(line) if len(line) > wrapper.width else line
+        for line in text.splitlines()
+    ) + "\n"
