@@ -39,8 +39,6 @@ def test_openai(monkeypatch):
 def test_magick():
     from pykern import pkunit
     from rnutil.pkcli import ocr
-    import random
-    import string
     import subprocess
 
     import shutil
@@ -52,7 +50,7 @@ def test_magick():
         pytest.skip("no font available via fc-match")
     f = r.stdout.strip()
     with pkunit.save_chdir_work():
-        t = "".join(random.choice(string.ascii_uppercase) for _ in range(16))
+        t = "Searchable text"
         subprocess.check_call(
             [
                 "magick",

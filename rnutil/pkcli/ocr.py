@@ -273,7 +273,10 @@ def _wrap_text(text):
     wrapper = textwrap.TextWrapper(
         width=100, break_long_words=False, break_on_hyphens=False
     )
-    return "\n".join(
-        wrapper.fill(line) if len(line) > wrapper.width else line
-        for line in text.splitlines()
-    ) + "\n"
+    return (
+        "\n".join(
+            wrapper.fill(line) if len(line) > wrapper.width else line
+            for line in text.splitlines()
+        )
+        + "\n"
+    )
