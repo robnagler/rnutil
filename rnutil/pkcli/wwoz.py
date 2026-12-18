@@ -10,10 +10,14 @@ from pykern import pkio, pkjson, pkinspect
 import contextlib
 import datetime
 import inspect
+import pathlib
 import re
 import requests
+import sqlite3
+import time
 import zoneinfo
 
+_DB_PATH = pathlib.Path.home() / ".local/share/wwoz/wwoz.db"
 _TZ = zoneinfo.ZoneInfo("America/Chicago")
 _URL = "https://wwoz.org/calendar/livewire-music"
 
@@ -34,6 +38,49 @@ def livewire(date=None, table=False, html_file=None):
         return requests.get(f"{_URL}?date={d}").text
 
     return _Output(table, _parse(_html())).as_str()
+
+
+def matches(days=60):
+    """Print upcoming events whose band is in the artist list.
+
+    Args:
+        days (int): how many days ahead to show [60]
+    """
+    d = _Db()
+    a = _artist_index(d.artists())
+    t = datetime.datetime.now(tz=_TZ).date()
+    return _Output(
+        True,
+        [
+            e.pkupdate(band=f"{e.band}  [{m}]")
+            for e in d.events(t, t + datetime.timedelta(days=int(days)))
+            if (m := _match(a, e.band))
+        ],
+    ).as_str()
+
+
+def update(days=60, bands_file=None):
+    """Refresh the event database for the next N days.
+
+    Args:
+        days (int): how many days ahead to fetch [60]
+        bands_file (str): load artist names (one per line) into the database
+    """
+    d = _Db()
+    if bands_file:
+        d.set_artists(pkio.read_text(bands_file).splitlines())
+    t = datetime.datetime.now(tz=_TZ).date()
+    n = 0
+    for i in range(int(days)):
+        x = t + datetime.timedelta(days=i)
+        pkdlog("{}", x)
+        r = requests.get(f"{_URL}?date={x}")
+        r.raise_for_status()
+        e = _parse(r.text)
+        d.replace_day(x, e)
+        n += len(e)
+        time.sleep(0.5)
+    return f"events={n} days={days} artists={len(d.artists())}\n"
 
 
 def visitors(days=60, html_dir=None):
@@ -68,6 +115,54 @@ def visitors(days=60, html_dir=None):
                 yield from v
 
     return _Output(True, _filter(_fetch())).as_str()
+
+
+class _Db:
+    def __init__(self):
+        _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self._c = sqlite3.connect(_DB_PATH)
+        self._c.executescript(
+            """
+            create table if not exists artist (name text primary key);
+            create table if not exists event (
+                band text not null,
+                date text not null,
+                time integer not null,
+                venue text not null,
+                primary key (date, time, venue, band)
+            );
+            """
+        )
+
+    def artists(self):
+        return [r[0] for r in self._c.execute("select name from artist")]
+
+    def events(self, start, stop):
+        return [
+            PKDict(band=r[0], date=r[1], time=r[2], venue=r[3])
+            for r in self._c.execute(
+                "select band, date, time, venue from event"
+                " where date >= ? and date < ? order by date, time",
+                (str(start), str(stop)),
+            )
+        ]
+
+    def replace_day(self, date, events):
+        with self._c:
+            self._c.execute("delete from event where date = ?", (str(date),))
+            self._c.executemany(
+                "insert or ignore into event (band, date, time, venue)"
+                " values (?, ?, ?, ?)",
+                [(e.band, e.date, e.time, e.venue) for e in events],
+            )
+
+    def set_artists(self, names):
+        with self._c:
+            self._c.execute("delete from artist")
+            self._c.executemany(
+                "insert or ignore into artist (name) values (?)",
+                [(n.strip(),) for n in names if n.strip()],
+            )
 
 
 class _Output:
@@ -223,6 +318,29 @@ class _XPath:
         for e in self._stack:
             r += f"  {e.func}:{e.line} {str(e.key):.100}\n"
         return r
+
+
+def _artist_index(names):
+    return set(n for n in map(_norm, names) if n)
+
+
+def _match(index, band):
+    t = _norm(band).split()
+    if (g := " ".join(t)) in index:
+        return g
+    for i in range(len(t)):
+        for j in range(i + 1, len(t) + 1):
+            g = " ".join(t[i:j])
+            if g in index and (j - i > 1 or len(g) >= 5):
+                return g
+    return None
+
+
+def _norm(name):
+    t = re.findall(r"[a-z0-9]+", name.casefold().replace("&", " and "))
+    if t and t[0] == "the":
+        t.pop(0)
+    return " ".join(t)
 
 
 def _parse(html):
