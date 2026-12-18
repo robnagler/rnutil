@@ -121,7 +121,7 @@ def ollama(file_pdf):
                     )
                 ],
                 model=os.environ.get("OLLAMA_MODEL") or _OLLAMA_MODEL,
-                options=PKDict(temperature=0),
+                options=PKDict(num_ctx=8192, temperature=0),
                 stream=False,
             ),
             timeout=600,
