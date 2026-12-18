@@ -139,9 +139,18 @@ def test_wrap_text():
     from rnutil.pkcli import ocr
 
     header = "4/3/81\n123 Main St\nDenver, CO\n\n"
-    line = "word " * 19 + "today"
+    line = "word " * 15 + "today"
     url = "https://example.org/" + "long-path-" * 10
     ending = "\n\nLove,\nMom\n"
     assert ocr._wrap_text(f"{header}{line} next {url}{ending}") == (
         f"{header}{line}\nnext\n{url}{ending}"
+    )
+
+
+def test_wrap_text_ascii_punctuation():
+    from rnutil.pkcli import ocr
+
+    assert (
+        ocr._wrap_text("\u201cIt\u2019s\u201d \u2013 a\u2014b\u2026\u00a0K\u00fche")
+        == '"It\'s" -- a--b... K\u00fche\n'
     )

@@ -19,6 +19,18 @@ import textwrap
 
 _OLLAMA_MODEL = "qwen3-vl:32b-instruct-q8_0"
 _OPENAI_MODEL = "gpt-5-mini"
+_PUNCTUATION = str.maketrans(
+    {
+        "\u00a0": " ",
+        "\u2013": "--",
+        "\u2014": "--",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2026": "...",
+    }
+)
 _DEFAULT_PROMPT = textwrap.dedent(
     """
     Transcribe this PDF into clean, readable plain text.
@@ -34,6 +46,9 @@ _DEFAULT_PROMPT = textwrap.dedent(
     names, numbers, and dates as closely as readability allows. Do not
     summarize, modernize, explain, or translate. If text is unclear, use
     [illegible] rather than guessing.
+
+    Use only 7-bit ASCII for punctuation: straight quotes, "--" for dashes,
+    and "..." for ellipses. Keep letters such as umlauts and accents as written.
 
     Formatting matters:
     - Use a blank line between logical paragraphs.
@@ -270,8 +285,9 @@ def _paths(file_pdf):
 
 def _wrap_text(text):
     """Wrap long lines without merging intentional breaks or splitting words."""
+    text = text.translate(_PUNCTUATION)
     wrapper = textwrap.TextWrapper(
-        width=100, break_long_words=False, break_on_hyphens=False
+        width=80, break_long_words=False, break_on_hyphens=False
     )
     return (
         "\n".join(
